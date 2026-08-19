@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"sync"
+	"time"
 )
 
 type Item struct {
@@ -16,16 +18,12 @@ type Stats struct {
 }
 
 // Handler serves the GET /api/stats route.
-//
-// BUG: Stats are recomputed from disk on every single request — no caching.
-// For a large dataset this is unnecessarily expensive.
-//
-// Fix: Cache the computed Stats in memory. Invalidate the cache only when
-// items.json is modified (hint: compare os.Stat().ModTime() across calls).
 type Handler struct {
 	dataPath string
 
-	// TODO: add cache fields here
+	mu          sync.RWMutex
+	cachedStats *Stats
+	cachedMtime time.Time
 }
 
 func NewHandler(dataPath string) *Handler {
@@ -35,7 +33,30 @@ func NewHandler(dataPath string) *Handler {
 // GET /api/stats
 func (h *Handler) Get() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// BUG: reads and parses the entire file on every request.
+		info, err := os.Stat(h.dataPath)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read data info"})
+			return
+		}
+
+		h.mu.RLock()
+		if h.cachedStats != nil && !info.ModTime().After(h.cachedMtime) {
+			stats := h.cachedStats
+			h.mu.RUnlock()
+			writeJSON(w, http.StatusOK, stats)
+			return
+		}
+		h.mu.RUnlock()
+
+		h.mu.Lock()
+		defer h.mu.Unlock()
+
+		// Double-check cache validity under the exclusive write lock
+		if h.cachedStats != nil && !info.ModTime().After(h.cachedMtime) {
+			writeJSON(w, http.StatusOK, h.cachedStats)
+			return
+		}
+
 		raw, err := os.ReadFile(h.dataPath)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read data"})
@@ -48,7 +69,10 @@ func (h *Handler) Get() http.Handler {
 			return
 		}
 
-		writeJSON(w, http.StatusOK, compute(items))
+		h.cachedStats = compute(items)
+		h.cachedMtime = info.ModTime()
+
+		writeJSON(w, http.StatusOK, h.cachedStats)
 	})
 }
 

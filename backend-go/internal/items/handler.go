@@ -32,9 +32,6 @@ func NewHandler(dataPath string) *Handler {
 }
 
 // readData reads items.json, using an in-memory cache keyed on file mtime.
-//
-// BUG: There is a race condition in this function.
-// Identify it and fix it.
 func (h *Handler) readData() ([]Item, error) {
 	info, err := os.Stat(h.dataPath)
 	if err != nil {
@@ -48,8 +45,22 @@ func (h *Handler) readData() ([]Item, error) {
 		return items, nil
 	}
 	h.mu.RUnlock()
-	// ↑ Lock is released here. Another goroutine can now enter and also
-	//   proceed past this point before either writes the cache.
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.readDataLocked()
+}
+
+// readDataLocked reads items.json under an already acquired lock.
+func (h *Handler) readDataLocked() ([]Item, error) {
+	info, err := os.Stat(h.dataPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if h.cached != nil && !info.ModTime().After(h.cachedMtime) {
+		return h.cached, nil
+	}
 
 	raw, err := os.ReadFile(h.dataPath)
 	if err != nil {
@@ -60,15 +71,14 @@ func (h *Handler) readData() ([]Item, error) {
 		return nil, err
 	}
 
-	// BUG: We write to h.cached and h.cachedMtime without holding any lock.
 	h.cached = items
 	h.cachedMtime = info.ModTime()
 
 	return items, nil
 }
 
-// writeData persists items to disk and invalidates the cache.
-func (h *Handler) writeData(items []Item) error {
+// writeDataLocked persists items to disk and invalidates the cache under an already acquired lock.
+func (h *Handler) writeDataLocked(items []Item) error {
 	raw, err := json.MarshalIndent(items, "", "  ")
 	if err != nil {
 		return err
@@ -76,9 +86,7 @@ func (h *Handler) writeData(items []Item) error {
 	if err := os.WriteFile(h.dataPath, raw, 0644); err != nil {
 		return err
 	}
-	h.mu.Lock()
 	h.cached = nil
-	h.mu.Unlock()
 	return nil
 }
 
@@ -159,12 +167,6 @@ func (h *Handler) Get() http.Handler {
 }
 
 // POST /api/items
-//
-// BUG: This handler is missing input validation entirely.
-// A request with an empty name or a negative price is accepted without error.
-// Add validation and return 400 Bad Request with a descriptive message when:
-//   - name is missing or blank
-//   - price is negative
 func (h *Handler) Create() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var newItem Item
@@ -173,9 +175,15 @@ func (h *Handler) Create() http.Handler {
 			return
 		}
 
-		// TODO: validate newItem fields before saving
+		if errMessage := validateItem(newItem); errMessage != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMessage})
+			return
+		}
 
-		data, err := h.readData()
+		h.mu.Lock()
+		defer h.mu.Unlock()
+
+		data, err := h.readDataLocked()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read data"})
 			return
@@ -184,7 +192,7 @@ func (h *Handler) Create() http.Handler {
 		newItem.ID = int(time.Now().UnixMilli())
 		data = append(data, newItem)
 
-		if err := h.writeData(data); err != nil {
+		if err := h.writeDataLocked(data); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save data"})
 			return
 		}
@@ -193,8 +201,6 @@ func (h *Handler) Create() http.Handler {
 }
 
 // PUT /api/items/{id}
-//
-// TODO: Implement this handler.
 //
 // Requirements:
 //   - Decode the JSON request body into an Item.
@@ -205,23 +211,98 @@ func (h *Handler) Create() http.Handler {
 //   - Persist the updated list and return the updated item with 200 OK.
 func (h *Handler) Update() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "not implemented"})
+		id, err := strconv.Atoi(r.PathValue("id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+			return
+		}
+
+		var updatedItem Item
+		if err := json.NewDecoder(r.Body).Decode(&updatedItem); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+			return
+		}
+
+		if errMessage := validateItem(updatedItem); errMessage != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMessage})
+			return
+		}
+
+		h.mu.Lock()
+		defer h.mu.Unlock()
+
+		data, err := h.readDataLocked()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read data"})
+			return
+		}
+
+		foundIndex := -1
+		for i, item := range data {
+			if item.ID == id {
+				foundIndex = i
+				break
+			}
+		}
+
+		if foundIndex == -1 {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "item not found"})
+			return
+		}
+
+		// Update name, category, and price. ID must not change.
+		data[foundIndex].Name = updatedItem.Name
+		data[foundIndex].Category = updatedItem.Category
+		data[foundIndex].Price = updatedItem.Price
+
+		if err := h.writeDataLocked(data); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save data"})
+			return
+		}
+		writeJSON(w, http.StatusOK, data[foundIndex])
 	})
 }
 
 // DELETE /api/items/{id}
-//
-// TODO: Implement this handler.
-//
-// Requirements:
-//   - Parse the {id} path parameter.
-//   - Find the item with the matching ID.
-//   - If not found, return 404.
-//   - Remove it from the list and persist the file.
-//   - Return 204 No Content (no body).
 func (h *Handler) Delete() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "not implemented"})
+		id, err := strconv.Atoi(r.PathValue("id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+			return
+		}
+
+		h.mu.Lock()
+		defer h.mu.Unlock()
+
+		data, err := h.readDataLocked()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read data"})
+			return
+		}
+
+		foundIndex := -1
+		for i, item := range data {
+			if item.ID == id {
+				foundIndex = i
+				break
+			}
+		}
+
+		if foundIndex == -1 {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "item not found"})
+			return
+		}
+
+		// Remove the item by slicing around it - order-preserving, no extra allocation.
+		data = append(data[:foundIndex], data[foundIndex+1:]...)
+
+		if err := h.writeDataLocked(data); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save data"})
+			return
+		}
+
+		w.WriteHeader(http.StatusNoContent)
 	})
 }
 
@@ -242,4 +323,14 @@ func parseIntDefault(s string, def int) int {
 		return def
 	}
 	return n
+}
+
+func validateItem(item Item) string {
+	if strings.TrimSpace(item.Name) == "" {
+		return "name is required"
+	}
+	if item.Price < 0 {
+		return "price must be non-negative"
+	}
+	return ""
 }
